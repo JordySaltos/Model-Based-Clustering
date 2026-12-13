@@ -1,0 +1,636 @@
+---
+title: "MLC-CUB Analysis of University Satisfaction"
+subtitle: "Model-based clustering under response uncertainty"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    code_folding: none
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo       = FALSE,
+  warning    = FALSE,
+  message    = FALSE,
+  fig.align  = "center",
+  fig.width  = 8,
+  fig.height = 5,
+  out.width  = "85%",
+  eval       = TRUE
+)
+
+# QUICK <- TRUE runs a fast test version (fewer simulated datasets); FALSE runs the full study.
+QUICK <- FALSE
+```
+
+# 1. Introduction
+
+Rating scales such as the seven-point Likert scale used in satisfaction surveys produce *ordinal* data. Treating them as continuous measurements ignores both their categorical nature and a basic feature of how people respond: a response reflects both what the respondent really thinks (*feeling*) and a degree of indecision (*uncertainty*). The **CUB** model (a Combination of a discrete Uniform and a shifted Binomial) encodes exactly this two-component decision process. Its multivariate latent-class extension, **MLC-CUB** (Ventura, Jacques and Zuccolotto, 2025), turns it into a model-based clustering method for several items at once.
+
+This notebook reproduces the main empirical results of that paper on the `univer` data student satisfaction with the orientation services of the University of Naples Federico II-and on a simulation study. Section 2 presents the formulation of the models: the CUB and MLC-CUB models, EM estimation, model selection and the identifiability issue. Sections 3-9 apply MLC-CUB to the `univer` data, selecting the number of classes by BIC, assessing the bootstrap stability of the partition, interpreting the clusters in terms of feeling and uncertainty, checking goodness of fit, and using an NMDS projection as an unsupervised check. Section 10 reports the simulation study, which evaluates recovery of the number of clusters, the partition and the parameters, both with and without contamination.
+
+**Notation.** Parameters are indexed as *(cluster, item)* = $(k,j)$, which matches the $K\times J$ parameter matrices in the code (`true_pi`, `true_xi`, `fit$pi`, `fit$xi`); the paper writes the same quantities as $\pi_{jk}$ and $\xi_{jk}$. The table below summarizes the symbols used throughout.
+
+| Symbol | Meaning |
+|:--|:--|
+| $i = 1,\dots,n$ | respondents |
+| $j = 1,\dots,J$ | items (here $J = 5$, each with $m_j = 7$ categories) |
+| $k = 1,\dots,K$ | latent classes (clusters) |
+| $R_{ij} \in \{1,\dots,m_j\}$ | rating of respondent $i$ on item $j$; $\mathbf{R}_i = (R_{i1},\dots,R_{iJ})$ |
+| $\omega_k$ | mixing proportion of cluster $k$, with $\omega_k > 0$ and $\sum_k \omega_k = 1$ |
+| $\xi_{kj} \in [0,1]$ | shape parameter of the shifted binomial; **feeling** $= 1-\xi_{kj}$ |
+| $\pi_{kj} \in (0,1]$ | weight of the binomial component; **uncertainty** $= 1-\pi_{kj}$ |
+| $Z_{ik}$, $V_{ij}$ | latent indicators: cluster membership, and binomial ($V_{ij}=1$) versus uniform ($V_{ij}=0$) answer |
+
+# 2. Models and estimation
+
+## 2.1 The CUB model
+
+For a single item with $m$ ordered categories, the CUB model says that a rating comes from a combination of two parts: a shifted binomial distribution, which represents the *feeling* toward the item, and a discrete uniform distribution, which represents the *uncertainty* of the answer (D'Elia and Piccolo, 2005):
+
+$$
+P(R = r \mid \pi, \xi) \;=\; \pi\, b_m(r;\xi) \;+\; (1-\pi)\,\frac{1}{m}, \qquad r = 1,\dots,m,
+\tag{1}
+$$
+
+where
+
+$$
+b_m(r;\xi) \;=\; \binom{m-1}{r-1}\, \xi^{\,m-r}\,(1-\xi)^{\,r-1}
+$$
+
+is the shifted binomial probability, $\pi \in (0,1]$ and $\xi \in [0,1]$. A small $\xi$ moves the binomial distribution toward higher ratings (strong positive feeling), while a small $\pi$ makes the distribution more spread out, because most answers then come from the uniform part.
+
+In other words, let $V \sim \mathrm{Bernoulli}(\pi)$ indicate which part produced the answer. If $V=1$, the rating follows $1+\mathrm{Bin}(m-1,\,1-\xi)$; if $V=0$, it is uniform on $\{1,\dots,m\}$. We use this way of writing the model both for simulation and for the EM algorithm, and it gives the expected rating
+
+$$
+\mathbb{E}[R] \;=\; \pi\,\bigl[\,1 + (m-1)(1-\xi)\,\bigr] \;+\; (1-\pi)\,\frac{m+1}{2}.
+\tag{2}
+$$
+
+## 2.2 The MLC-CUB model
+
+To cluster respondents across $J$ items at once, the MLC-CUB model assumes that each respondent belongs to one of $K$ latent classes, $Z_i \sim \mathrm{Categorical}(\omega_1,\dots,\omega_K)$, and that, **given the class**, the $J$ answers are independent CUB variables whose parameters depend on both the class and the item. Specifically, for a respondent in class $k$, the probability of observing rating $r$ on item $j$ is
+
+$$
+\pi_{kj}\, b_{m_j}(r;\xi_{kj}) + (1-\pi_{kj})\frac{1}{m_j},
+$$
+
+where $b_{m_j}(r;\xi_{kj})$ is the shifted binomial probability defined in Section 2.1. Therefore, the conditional probability of a response vector $\mathbf{r} = (r_1,\dots,r_J)$ given membership in class $k$ is
+
+$$
+P(\mathbf{R}_i = \mathbf{r} \mid Z_{ik}=1) \;=\; \prod_{j=1}^{J} \Bigl[ \pi_{kj}\, b_{m_j}(r_j;\xi_{kj}) + (1-\pi_{kj})\frac{1}{m_j} \Bigr].
+\tag{3}
+$$
+
+Averaging over the classes gives the finite mixture
+
+$$
+P(\mathbf{R}_i = \mathbf{r}) \;=\; \sum_{k=1}^{K} \omega_k \prod_{j=1}^{J} \Bigl[ \pi_{kj}\, b_{m_j}(r_j;\xi_{kj}) + (1-\pi_{kj})\frac{1}{m_j} \Bigr],
+\tag{4}
+$$
+
+and the log-likelihood for a sample of $n$ independent respondents is
+
+$$
+\ell(\theta) \;=\; \sum_{i=1}^{n} \log \sum_{k=1}^{K} \omega_k \prod_{j=1}^{J} \Bigl[ \pi_{kj}\, b_{m_j}(R_{ij};\xi_{kj}) + (1-\pi_{kj})\frac{1}{m_j} \Bigr].
+\tag{5}
+$$
+
+Conditional independence keeps the model parsimonious: it has $\nu_K = 2KJ + K - 1$ free parameters (a pair $(\pi_{kj},\xi_{kj})$ per cluster and item, plus $K-1$ free proportions). Correlation between items is captured only through cluster membership. The model also allows items with different numbers of categories $m_j$, which the BOS model cannot handle.
+
+## 2.3 Estimation by the EM algorithm
+
+We introduce two latent variables: the cluster indicator $Z_{ik}$ and the component indicator $V_{ij}$, with $V_{ij}\mid Z_{ik}=1 \sim \mathrm{Bernoulli}(\pi_{kj})$. The complete-data log-likelihood is
+
+$$
+\ell_c(\theta) = \sum_{i=1}^{n}\sum_{k=1}^{K} Z_{ik}\Bigl\{ \log\omega_k + \sum_{j=1}^{J}\Bigl[ V_{ij}\bigl(\log\pi_{kj} + \log b_{m_j}(R_{ij};\xi_{kj})\bigr) + (1-V_{ij})\bigl(\log(1-\pi_{kj}) - \log m_j\bigr)\Bigr]\Bigr\}.
+\tag{6}
+$$
+
+At iteration $t$, the **E-step** replaces $Z_{ik}$ and $V_{ij}$ by their conditional expectations given the data and the current parameters $\theta^{(t)}$:
+
+$$
+\tau_{ik} = \frac{\omega_k \prod_{j} f_{kj}(R_{ij})}{\sum_{l=1}^{K} \omega_l \prod_{j} f_{lj}(R_{ij})},
+\qquad
+\nu_{ikj} = \frac{\pi_{kj}\, b_{m_j}(R_{ij};\xi_{kj})}{f_{kj}(R_{ij})},
+\qquad
+\eta_{ikj} = \tau_{ik}\,\nu_{ikj},
+\tag{7}
+$$
+
+where $\tau_{ik}$ is the posterior probability that respondent $i$ belongs to cluster $k$, $\nu_{ikj}$ is the probability that the answer to item $j$ comes from the binomial (feeling) part given the cluster, and $\eta_{ikj}$ is their product. The **M-step** has closed-form solutions, all of them weighted averages:
+
+$$
+\hat\omega_k = \frac{\sum_{i}\tau_{ik}}{n},
+\qquad
+\hat\pi_{kj} = \frac{\sum_{i}\eta_{ikj}}{\sum_{i}\tau_{ik}},
+\qquad
+\hat\xi_{kj} = \frac{\sum_{i}\eta_{ikj}\,(m_j - R_{ij})}{(m_j-1)\sum_{i}\eta_{ikj}}.
+\tag{8}
+$$
+
+The two steps are repeated until the relative change of the log-likelihood falls below a tolerance. Because the likelihood (5) has several modes, the algorithm is run from several random starting points and the solution with the highest log-likelihood is kept.
+
+## 2.4 Model selection and classification
+
+We choose the number of clusters using the Bayesian information criterion,
+
+$$
+\mathrm{BIC}_K \;=\; -2\,\ell(\hat\theta_K) \;+\; \nu_K \log n,
+\tag{9}
+$$
+
+and we prefer the model with the smallest value. After fitting the model, we assign each respondent to the cluster with the highest posterior probability,
+
+$$
+\hat z_i \;=\; \arg\max_{k}\; \tau_{ik}.
+\tag{10}
+$$
+
+## 2.5 Identifiability and stability
+
+Expanding the product in (4) gives $K\cdot 2^J$ terms, one for each choice of binomial or uniform component per item. The term in which **every** item is answered by the uniform component is the same for all clusters:
+
+$$
+\sum_{k=1}^{K}\omega_k\prod_{j=1}^{J}\frac{1-\pi_{kj}}{m_j}
+\;=\;\Bigl(\prod_{j=1}^{J}\frac{1}{m_j}\Bigr)\,c,
+\qquad
+c \;=\; \sum_{k=1}^{K}\omega_k\prod_{j=1}^{J}(1-\pi_{kj}).
+\tag{11}
+$$
+
+Thus this part of the likelihood only identifies the total weight $c$, not how it is split across clusters. A small numerical example with $J=3$ and $K=2$ shows how different parameter values can yield the same $c$:
+
+| | $\boldsymbol\omega$ | $\pi_{1\cdot}$ | $\pi_{2\cdot}$ | $c = \sum_k \omega_k \prod_j (1-\pi_{kj})$ |
+|:--|:--|:--|:--|:--|
+| Set A | $(0.5,\,0.5)$ | $0.5$ for all items | $0.5$ for all items | $0.5\cdot 0.5^3 + 0.5\cdot 0.5^3 = 0.125$ |
+| Set B | $(0.4,\,0.6)$ | $0.4$ for all items | $0.6$ for all items | $0.4\cdot 0.6^3 + 0.6\cdot 0.4^3 \approx 0.125$ |
+
+Respondents who answer every item "at random" look the same regardless of cluster, so the data can tell us how many there are (here $12.5\%$) but not how they are split across clusters. The ambiguity is partial: terms with at least one binomial answer still depend on the individual $\pi_{kj}$. It is largest when the $\pi_{kj}$ are small and essentially disappears when certainty is high (e.g., for $\pi_{kj}=0.8$ and $J=3$, $(1-\pi)^3 = 0.008$).
+
+Since no formal solution exists yet, the paper proposes an empirical diagnostic: fit the model to $B$ bootstrap resamples and compute the **adjusted Rand index** (ARI) between the original partition and each bootstrap partition. Given two partitions with contingency table $n_{uv}$ and marginal totals $a_u=\sum_v n_{uv}$ and $b_v=\sum_u n_{uv}$,
+
+$$
+\mathrm{ARI} \;=\; \frac{\sum_{u,v}\binom{n_{uv}}{2} - s}{\tfrac12\Bigl[\sum_{u}\binom{a_u}{2}+\sum_{v}\binom{b_v}{2}\Bigr] - s},
+\qquad
+s \;=\; \frac{\sum_u\binom{a_u}{2}\sum_v\binom{b_v}{2}}{\binom{n}{2}}.
+\tag{12}
+$$
+
+The ARI equals $1$ for identical partitions and has expectation $0$ for partitions that agree only by chance; it is invariant to cluster relabeling. A left-skewed distribution of bootstrap ARI values close to $1$ indicates a stable partition, while mass near $0$ signals identifiability problems.
+
+# 3. Environment
+
+The analysis uses `CUBClustR` to fit MLC-CUB models, together with `CUB` (data), `ggplot2` (graphics), `mclust` (adjusted Rand index) and `vegan` (NMDS). The chunk below installs any missing package, turns on Rtools on Windows when available and creates the `results/` folder, where every table and figure is saved.
+
+```{r environment, include=FALSE}
+options(repos = c(CRAN = "https://cloud.r-project.org"), timeout = 1200)
+
+project_dir <- tryCatch({
+  if (requireNamespace("rstudioapi", quietly = TRUE) && rstudioapi::isAvailable())
+    dirname(rstudioapi::getSourceEditorContext()$path) else getwd()
+}, error = function(e) getwd())
+setwd(project_dir); dir.create("results", showWarnings = FALSE)
+
+user_lib <- Sys.getenv("R_LIBS_USER")
+if (nzchar(user_lib)) {
+  dir.create(user_lib, TRUE, showWarnings = FALSE)
+  .libPaths(c(user_lib, .libPaths()))
+}
+
+# Windows: enable Rtools if installed
+if (.Platform$OS.type == "windows") {
+  tag <- if (getRversion() >= "4.5.0") "rtools45" else
+         if (getRversion() >= "4.4.0") "rtools44" else "rtools43"
+  rt  <- file.path("C:", tag)
+  if (file.exists(file.path(rt, "usr", "bin", "make.exe"))) {
+    extra <- c(file.path(rt, "usr", "bin"),
+               Sys.glob(file.path(rt, "*mingw*", "bin")))
+    extra <- normalizePath(extra[file.exists(extra)],
+                           winslash = "\\", mustWork = FALSE)
+    Sys.setenv(PATH = paste(c(extra, Sys.getenv("PATH")), collapse = ";"))
+    do.call(Sys.setenv, setNames(list(rt), paste0(toupper(tag), "_HOME")))
+  }
+}
+
+cran_pkgs <- c("CUB", "doParallel", "foreach", "ggplot2",
+               "mclust", "Rcpp", "reshape2", "vegan")
+missing   <- cran_pkgs[!vapply(cran_pkgs, requireNamespace,
+                               logical(1), quietly = TRUE)]
+if (length(missing)) install.packages(missing, lib = .libPaths()[1])
+
+if (!requireNamespace("CUBClustR", quietly = TRUE)) {
+  tarball <- list.files(project_dir, pattern = "^CUBClustR_.*\\.tar\\.gz$",
+                        full.names = TRUE)
+  if (!length(tarball))
+    stop("Place CUBClustR_*.tar.gz next to this Rmd file.")
+  install.packages(tarball[1], repos = NULL, type = "source",
+                   lib = .libPaths()[1])
+}
+
+suppressPackageStartupMessages({
+  library(CUBClustR); library(CUB); library(ggplot2); library(vegan)
+})
+
+set.seed(123)
+n_cores <- max(1, min(10, parallel::detectCores() - 1, na.rm = TRUE))
+
+color5 <- c("#E63946", "#F4A261","#E9C46A","#2A9D8F", "#9B2226")
+
+color3 <- c("#E63946", "#F4A261", "#2A9D8F")
+
+save_p <- function(p, file, w = 8, h = 5)
+  ggsave(file.path("results", file), p, width = w, height = h, dpi = 300)
+```
+
+# 4. Data
+
+The `univer` dataset from the `CUB` package contains the answers of university students to a survey on the orientation services of the University of Naples Federico II. We analyse five ordinal items, rated from $1$ (very unsatisfied) to $7$ (extremely satisfied): acquired information, willingness of the staff, opening hours, competence of the staff and global satisfaction. They are stored in columns 8 to 12 of the data frame, so $J = 5$ and $m_j = 7$ for every item.
+
+```{r data, include=FALSE}
+data(univer)
+R <- apply(univer[, 8:12], 2, as.integer)
+m_vec <- rep(7L, ncol(R))
+```
+
+After loading, the response matrix has 1172 respondents and 5 items.
+
+# 5. Model Selection
+
+We fit MLC-CUB models with $K = 1, \ldots, 7$ latent classes by maximum likelihood (EM algorithm, Section 2.3) and compare them using the BIC in Equation (9). Lower values indicate a better trade-off between goodness of fit, measured by $-2\ell(\hat\theta_K)$, and complexity, penalised by $\nu_K\log n$. The preferred model is the one at the minimum of the BIC curve; the paper reports $K = 5$ for these data, and all the following sections fix $K = 5$. The arguments `EM_iter` and `max_iter` control the EM settings of each fit.
+
+```{r model-fit, include=FALSE}
+ms <- compare_MLCCUB_models(R, m_vec, K_vector = 1:7,
+                            EM_iter = 10, max_iter = 1000)
+write.csv(ms$summary, "results/BIC_summary.csv", row.names = FALSE)
+```
+
+The figure shows how the BIC changes with the number of classes. The initial drop reflects the gain in fit obtained by adding clusters, and the later rise shows the penalty taking over once extra classes no longer justify their additional parameters.
+
+```{r bic-plot}
+p_bic <- ggplot(ms$summary, aes(K, BIC)) +
+  geom_line(color = color5[1], linewidth = 1.2) +
+  geom_point(color = color5[3], size = 3) +
+  scale_x_continuous(breaks = 1:7) +
+  labs(title = "BIC across latent classes",
+       x = "Number of classes (K)", y = "BIC") +
+  theme_minimal(base_size = 13)
+save_p(p_bic, "01_BIC_trend.png")
+p_bic
+```
+
+# 6. Stability of the $K = 5$ Partition
+
+To check whether the selected $K = 5$ partition is reproducible, we refit the model on bootstrap resamples and measure the agreement between the original and the bootstrap assignments with the adjusted Rand index of Equation (12). Values close to $1$ indicate a highly stable partition, while values near $0$ indicate agreement no better than chance. Following Section 2.5, a left-skewed distribution concentrated near $1$ also suggests that the identifiability problem caused by the uniform component is not affecting the fitted model. The number of resamples is kept small here (`n_boot = 10`) to save time; the paper uses $100$, which gives a smoother distribution. How the original and bootstrap partitions are compared on the same respondents is handled inside `check_identifiability()`.
+
+```{r identifiability}
+ident <- tryCatch(
+  check_identifiability(R, m_vec, K = 5, n_boot = 10, n_cores = n_cores),
+  error = function(e) check_identifiability(R, m_vec, K = 5,
+                                            n_boot = 10, n_cores = 1))
+save_p(ident$plot, "02_identifiability_ARI.png")
+ident$plot
+```
+
+# 7. Cluster Characterisation
+
+Each latent class $k$ is described, for every item $j$, by two parameters (Section 2.1): the shape parameter $\xi_{kj} \in [0,1]$ of the shifted binomial, which defines the **feeling** $1-\xi_{kj}$, and the probability $\pi_{kj}$ that the answer follows this structured component rather than the uniform one, which defines the **uncertainty** $1-\pi_{kj}$. Every (cluster, item) pair can therefore be placed on a plane with uncertainty on one axis and feeling on the other. Following the paper, clusters whose items sit at high feeling and low uncertainty correspond to respondents who are satisfied and consistent in their answers, while high uncertainty means that the answer is close to random. The expected rating of cluster $k$ on item $j$ follows from Equation (2),
+
+$$
+\mu_{kj} \;=\; \pi_{kj}\bigl[\,1 + (m_j-1)(1-\xi_{kj})\,\bigr] + (1-\pi_{kj})\,\frac{m_j+1}{2},
+$$
+
+and the size of each cluster is the estimated mixing proportion $\hat\omega_k$. For reference, the paper obtains three large clusters with low uncertainty and high satisfaction (cluster 5, with $\hat\omega_5 = 0.23$, being the most satisfied) and two small ones: a dissatisfied cluster ($\hat\omega_1 = 0.03$) and a medium-low one ($\hat\omega_2 = 0.07$).
+
+```{r cluster-plot}
+k5 <- ms$all_models$K5
+p_par <- plot_MLCCUB_clusters(k5) + labs(title = "Parameter space (K = 5)")
+save_p(p_par, "03_cluster_parameter_space.png")
+p_par
+```
+
+The next figure compares, for every item, the observed distribution of ratings with the distribution implied by the fitted model. The observed relative frequency of category $r$ on item $j$ is $f_j(r) = n^{-1}\sum_{i}\mathbb{1}\{R_{ij}=r\}$, and the theoretical one is obtained by marginalising (3) over the clusters,
+
+$$
+\hat p_j(r) \;=\; \sum_{k=1}^{K}\hat\omega_k\,\hat f_{kj}(r).
+$$
+
+A close match between the two indicates that the mixture of CUB components reproduces the shape of each item.
+
+```{r fit-plot, fig.width = 10, fig.height = 7}
+p_fit <- plot_CUB_fit(k5, R, m_vec, line_color = color5[3])
+save_p(p_fit, "04_observed_vs_theoretical_fit.png", w = 10, h = 7)
+p_fit
+```
+
+# 8. NMDS Projection
+
+As an unsupervised check, we project $800$ randomly selected respondents onto two dimensions through non-metric multidimensional scaling (NMDS). The dissimilarity between respondents $a$ and $b$ is the Manhattan distance between their rating vectors,
+
+$$
+d_{ab} \;=\; \sum_{j=1}^{J}\bigl|R_{aj}-R_{bj}\bigr|,
+$$
+
+and NMDS looks for two-dimensional coordinates whose inter-point distances $\tilde d_{ab}$ preserve the *rank order* of the $d_{ab}$. The fidelity of the projection is measured by Kruskal's stress,
+
+$$
+\mathrm{Stress} \;=\; \sqrt{\frac{\sum_{a<b}\bigl(\tilde d_{ab}-\hat d_{ab}\bigr)^2}{\sum_{a<b}\tilde d_{ab}^{\,2}}},
+$$
+
+where $\hat d_{ab}$ are the distances fitted by monotone regression on the $d_{ab}$. As a rule of thumb, values below $0.1$ are excellent, below $0.2$ acceptable, and above $0.2$ potentially misleading. Points are coloured by the cluster assignment (10) of the $K = 5$ model; if the clusters occupy distinct regions of the map, the partition found by the model is also visible in a model-free representation of the data. Since ratings are integers, many respondents share the same coordinates, so a small jitter is added to make them visible.
+
+```{r nmds}
+idx <- sample(nrow(R), 800)
+nm  <- metaMDS(R[idx, ], distance = "manhattan", k = 2, trymax = 20,
+               autotransform = FALSE, trace = 0)
+
+nm_df <- data.frame(
+  NMDS1   = nm$points[, 1],
+  NMDS2   = nm$points[, 2],
+  Cluster = factor(k5$class[idx])
+)
+
+p_nm <- ggplot(nm_df, aes(NMDS1, NMDS2, color = Cluster)) +
+  geom_jitter(width = 0.3, height = 0.3, alpha = 0.8, size = 2) +
+  scale_color_manual(values = color5) +
+  labs(title = "NMDS projection of respondents",
+       subtitle = sprintf("Stress = %.3f", nm$stress),
+       x = "Dimension 1", y = "Dimension 2") +
+  theme_minimal(base_size = 13) +
+  theme(plot.title = element_text(face = "bold"))
+save_p(p_nm, "05_NMDS_clusters.png")
+p_nm
+```
+
+# 9. Simulation Study
+
+To assess how well the method recovers the clusters and the parameters, we simulate data from a two-class MLC-CUB model with known class weights $\boldsymbol\omega = (0.25, 0.75)$ and, for each of $J = 3$ items, shape parameters $\xi$ and binomial weights $\pi$ given by
+
+$$
+\Xi = \begin{pmatrix} 0.30 & 0.20 & 0.10 \\ 0.70 & 0.80 & 0.70 \end{pmatrix},
+\qquad
+\Pi = \begin{pmatrix} 0.80 & 0.90 & 0.60 \\ 0.60 & 0.80 & 0.70 \end{pmatrix},
+$$
+
+whose rows correspond to the two classes. These values describe low-uncertainty respondents, the case of main practical interest, and the two classes have clearly different feeling levels.
+
+```{r sim-setup, include=FALSE}
+true_pi    <- rbind(c(.80, .90, .60), c(.60, .80, .70))
+true_xi    <- rbind(c(.30, .20, .10), c(.70, .80, .70))
+true_omega <- c(.25, .75)
+m_sim <- 7L; J_sim <- 3L; K_true <- 2L
+n_values <- c(100, 500, 1000)
+N_SIM <- if (isTRUE(QUICK)) 20 else 100; K_cand <- 1:4; EM_SIM <- 5
+NOISE_PROP <- 0.10; NOISE_SD <- 1.5; USE_CACHE <- TRUE
+
+simulate_MLCCUB <- function(n, pi_mat, xi_mat, omega, m,
+                            noise_prop = 0, noise_sd = NOISE_SD) {
+  K <- length(omega); J <- ncol(pi_mat)
+  z <- sample.int(K, n, TRUE, prob = omega)
+  R <- matrix(0L, n, J)
+  for (j in seq_len(J)) {
+    feel <- 1L + rbinom(n, m - 1, 1 - xi_mat[cbind(z, j)])
+    unif <- sample.int(m, n, TRUE)
+    R[, j] <- ifelse(runif(n) < pi_mat[cbind(z, j)], feel, unif)
+  }
+  if (noise_prop > 0) {
+    idx <- sample.int(n, round(noise_prop * n))
+    brk <- c(-Inf, seq(1.5, m - 0.5, 1), Inf)
+    p_g <- diff(pnorm(brk, mean = (m + 1) / 2, sd = noise_sd))
+    for (j in seq_len(J)) R[idx, j] <- sample.int(m, length(idx), TRUE, prob = p_g)
+  }
+  list(R = R, z = z)
+}
+
+posterior_MLCCUB <- function(R, pi_mat, xi_mat, omega, m) {
+  K <- length(omega); n <- nrow(R); m <- rep_len(m, ncol(R))
+  logp <- matrix(log(omega), n, K, byrow = TRUE)
+  for (k in seq_len(K)) for (j in seq_len(ncol(R))) {
+    dens <- pi_mat[k, j] * dbinom(R[, j] - 1, m[j] - 1, 1 - xi_mat[k, j]) +
+            (1 - pi_mat[k, j]) / m[j]
+    logp[, k] <- logp[, k] + log(dens)
+  }
+  logp <- logp - apply(logp, 1, max)
+  p <- exp(logp)
+  p / rowSums(p)
+}
+
+set.seed(2026)
+big <- simulate_MLCCUB(1e5, true_pi, true_xi, true_omega, m_sim)
+ARI_opt <- mclust::adjustedRandIndex(
+  big$z,
+  max.col(posterior_MLCCUB(big$R, true_pi, true_xi, true_omega, m_sim))
+)
+rm(big)
+```
+
+## 9.1 Design
+
+Each dataset is generated hierarchically, following the latent-variable representation of Section 2.1:
+
+1. Draw the class $Z_i \sim \mathrm{Categorical}(\boldsymbol\omega)$;
+2. For each item $j$, draw $V_{ij}\sim\mathrm{Bernoulli}(\pi_{Z_i j})$;
+3. If $V_{ij}=1$, set $R_{ij} = 1 + B_{ij}$ with $B_{ij}\sim\mathrm{Bin}(m-1,\,1-\xi_{Z_i j})$; otherwise draw $R_{ij}$ uniformly on $\{1,\dots,m\}$.
+
+We consider sample sizes $n \in \{100, 500, 1000\}$, with and without contamination. In the noise scenario, $10\%$ of the respondents are replaced by draws from a discretised Gaussian centred at the midpoint of the scale, $\mu = (m+1)/2$, with standard deviation $\sigma = 1.5$, so that
+
+$$
+P(R = r) \;=\; \Phi\!\Bigl(\tfrac{r+1/2-\mu}{\sigma}\Bigr)-\Phi\!\Bigl(\tfrac{r-1/2-\mu}{\sigma}\Bigr),
+\qquad r = 2,\dots,m-1,
+$$
+
+where the two extreme categories absorb the tails. The answers of contaminated respondents are drawn independently for each item. A Gaussian is used because uniform contamination cannot be applied to CUB models, since the uniform is already one of the two components. For each configuration, $N = 100$ datasets are simulated. In each dataset, models with $K \in \{1, 2, 3, 4\}$ are fitted, the number of classes is selected by the BIC (9), and the agreement with the true partition is measured by the ARI (12).
+
+The **oracle ARI** is the ARI obtained by classifying a very large sample ($10^5$ observations) with the *true* parameters, assigning each respondent to the class with the highest posterior probability (7)–(10). Its value, `r if (exists("ARI_opt")) round(ARI_opt, 3) else "0.74"`, is the best recovery that can be expected from any estimated model on this design, because even perfect knowledge of the parameters cannot remove the overlap between the two classes. It is drawn as a dashed line in the figures below.
+
+```{r sim-run, include=FALSE}
+align_clusters <- function(fit, pi_t, xi_t) {
+  perms <- list(1:2, 2:1)
+  cost <- sapply(perms, function(p)
+    sum((fit$pi[p, ] - pi_t)^2) + sum((fit$xi[p, ] - xi_t)^2))
+  perms[[which.min(cost)]]
+}
+
+run_one <- function(task) {
+  set.seed(task$seed)
+  d <- simulate_MLCCUB(task$n, true_pi, true_xi, true_omega, m_sim,
+                       noise_prop = task$noise)
+  cmp <- suppressMessages(compare_MLCCUB_models(
+    d$R, rep(m_sim, J_sim), K_vector = K_cand,
+    EM_iter = EM_SIM, max_iter = 500))
+  best <- cmp$best_model
+  par_est <- NULL
+  if (!is.null(cmp$all_models$K2)) {
+    f2 <- cmp$all_models$K2
+    p  <- align_clusters(f2, true_pi, true_xi)
+    par_est <- list(pi = f2$pi[p, , drop = FALSE],
+                    xi = f2$xi[p, , drop = FALSE])
+  }
+  list(n = task$n, noise = task$noise, seed = task$seed,
+       best_K = cmp$best_k,
+       ARI = mclust::adjustedRandIndex(d$z, best$class),
+       par = par_est)
+}
+
+tasks <- list(); s <- 1000
+for (noise in c(0, NOISE_PROP)) for (n in n_values) for (b in seq_len(N_SIM)) {
+  s <- s + 1
+  tasks[[length(tasks) + 1]] <- list(n = n, noise = noise, seed = s)
+}
+tasks <- tasks[order(-vapply(tasks, `[[`, 0, "n"))]
+
+sim_key <- list(N_SIM, n_values, K_cand, EM_SIM, NOISE_PROP, NOISE_SD,
+                true_pi, true_xi, true_omega)
+cache_file <- "results/sim_results.rds"
+sim_res <- NULL
+if (USE_CACHE && file.exists(cache_file)) {
+  cached <- readRDS(cache_file)
+  if (identical(cached$key, sim_key)) sim_res <- cached$results
+}
+if (is.null(sim_res)) {
+  nc <- max(1, min(n_cores, length(tasks)))
+  if (nc > 1) {
+    cl <- parallel::makeCluster(nc)
+    sim_res <- tryCatch({
+      parallel::clusterEvalQ(cl, library(CUBClustR))
+      parallel::clusterExport(cl, c("simulate_MLCCUB", "posterior_MLCCUB",
+                          "align_clusters", "run_one",
+                          "true_pi", "true_xi", "true_omega",
+                          "m_sim", "J_sim", "K_cand", "EM_SIM", "NOISE_SD"),
+                    envir = globalenv())
+      parallel::parLapplyLB(cl, tasks, run_one)
+    }, error = function(e) {
+      message("Parallel mode failed (", conditionMessage(e), "); falling back to a single core.")
+      NULL
+    })
+    parallel::stopCluster(cl)
+    if (is.null(sim_res)) sim_res <- lapply(tasks, run_one)
+  } else sim_res <- lapply(tasks, run_one)
+  saveRDS(list(key = sim_key, results = sim_res), cache_file)
+}
+```
+
+## 9.2 Cluster Recovery
+
+The table reports the percentage of datasets in which the BIC correctly recovers $K = 2$, that is $100\,N^{-1}\sum_{s=1}^{N}\mathbb{1}\{\hat K_s = 2\}$. The figure shows the distribution of the ARI as a function of sample size, separately for the clean and contaminated scenarios. We expect the ARI to approach the oracle value as $n$ grows, and contamination to lower both the recovery of $K$ and the ARI.
+
+```{r sim-summary}
+sim_df <- data.frame(
+  n      = factor(vapply(sim_res, `[[`, 0, "n"), levels = n_values),
+  noise  = vapply(sim_res, `[[`, 0, "noise"),
+  best_K = vapply(sim_res, `[[`, 0, "best_K"),
+  ARI    = vapply(sim_res, `[[`, 0, "ARI")
+)
+sim_df$Scenario <- factor(
+  ifelse(sim_df$noise == 0, "Without noise",
+         sprintf("With %d%% noise", NOISE_PROP * 100)),
+  levels = c("Without noise", sprintf("With %d%% noise", NOISE_PROP * 100))
+)
+
+K_rec <- aggregate(best_K ~ n + Scenario, data = sim_df,
+                   FUN = function(x) round(100 * mean(x == K_true), 1))
+names(K_rec)[3] <- "Pct K recovered"
+write.csv(K_rec, "results/sim_K_recovery_BIC.csv", row.names = FALSE)
+knitr::kable(K_rec, caption = "Percentage of datasets where BIC selects K = 2")
+```
+
+```{r sim-ari, fig.width = 9, fig.height = 5}
+col_n <- setNames(color3, n_values)
+fig5 <- ggplot(sim_df, aes(n, ARI, fill = n)) +
+  geom_boxplot(width = 0.5, outlier.size = 1) +
+  geom_hline(yintercept = ARI_opt, color = color5[1], linetype = "dashed") +
+  facet_wrap(~ Scenario) +
+  scale_fill_manual(values = col_n, guide = "none") +
+  scale_y_continuous(limits = c(0, 1)) +
+  labs(title = "Adjusted Rand Index by sample size",
+       subtitle = sprintf("Optimal ARI = %.2f; %d datasets per n",
+                          ARI_opt, N_SIM),
+       x = "Sample size", y = "ARI") +
+  theme_classic(base_size = 13) +
+  theme(strip.background = element_blank(),
+        strip.text = element_text(face = "bold", size = 12))
+save_p(fig5, "06_sim_ARI_boxplots.png", w = 9, h = 5)
+fig5
+```
+
+## 9.3 Parameter Recovery
+
+We now examine the estimates of $\xi$ and $\pi$ when the fitted model has $K = 2$. Since cluster labels in a mixture are arbitrary, we first match the fitted classes to the true ones by choosing the permutation $\sigma$ that minimises
+
+$$
+\sum_{k,j}\bigl(\hat\pi_{\sigma(k)j}-\pi_{kj}\bigr)^2+\bigl(\hat\xi_{\sigma(k)j}-\xi_{kj}\bigr)^2 .
+$$
+
+In the figures, true values are shown as points and boxplots summarise the estimates across simulated datasets. Estimates concentrate around the true values as $n$ grows. Dispersion is visibly larger with noise, and larger for $\pi$ than for $\xi$: the uniform component is harder to separate from the binomial one in small samples.
+
+```{r sim-param-prep, include=FALSE}
+param_long <- do.call(rbind, lapply(sim_res, function(r) {
+  if (is.null(r$par)) return(NULL)
+  g <- rbind(expand.grid(param = "xi", j = 1:3, k = 1:2),
+             expand.grid(param = "pi", j = 1:3, k = 1:2))
+  g$value <- ifelse(g$param == "xi",
+                    r$par$xi[cbind(g$k, g$j)],
+                    r$par$pi[cbind(g$k, g$j)])
+  g$n <- r$n; g$noise <- r$noise; g
+}))
+param_long$n   <- factor(param_long$n, levels = n_values)
+param_long$lab <- with(param_long, paste0(param, "[", j, ",", k, "]"))
+
+plot_param <- function(par, nv, title) {
+  lv  <- paste0(par, "[", c(paste(1:3, 1, sep = ","),
+                            paste(1:3, 2, sep = ",")), "]")
+  dat <- subset(param_long, param == par & noise == nv)
+  dat$lab <- factor(dat$lab, levels = lv)
+  tr  <- expand.grid(lab = factor(lv, lv), n = factor(n_values, n_values))
+  tr$value <- c(t(if (par == "xi") true_xi else true_pi))[as.integer(tr$lab)]
+  ggplot(dat, aes(lab, value, fill = n)) +
+    geom_boxplot(position = position_dodge(0.8), width = 0.7,
+                 outlier.size = 0.8) +
+    geom_point(data = tr, aes(lab, value, group = n),
+               position = position_dodge(0.8), color = color5[1],
+               size = 1.8, inherit.aes = FALSE) +
+    geom_vline(xintercept = 3.5, linetype = "dashed", color = "grey60") +
+    scale_x_discrete(labels = function(l) parse(text = l)) +
+    scale_fill_manual(values = col_n, name = "n") +
+    scale_y_continuous(limits = c(0, 1)) +
+    labs(title = title, x = NULL, y = NULL) +
+    theme_classic(base_size = 13) +
+    theme(legend.position = "bottom",
+          axis.text.x = element_text(size = 12),
+          plot.title = element_text(face = "bold"))
+}
+```
+
+```{r sim-xi, fig.width = 8, fig.height = 4.5}
+f_xi <- plot_param("xi", 0, sprintf("xi estimates over %d datasets", N_SIM))
+save_p(f_xi, "07_sim_xi_estimates.png", w = 8, h = 4.5)
+f_xi
+```
+
+```{r sim-pi, fig.width = 8, fig.height = 4.5}
+f_pi <- plot_param("pi", 0, sprintf("pi estimates over %d datasets", N_SIM))
+save_p(f_pi, "08_sim_pi_estimates.png", w = 8, h = 4.5)
+f_pi
+```
+
+The next figures repeat the exercise for the contaminated scenario.
+
+```{r sim-xi-noise, fig.width = 8, fig.height = 4.5}
+f_xi_n <- plot_param("xi", NOISE_PROP, "xi estimates with noise")
+save_p(f_xi_n, "07b_sim_xi_estimates_noise.png", w = 8, h = 4.5)
+f_xi_n
+```
+
+```{r sim-pi-noise, fig.width = 8, fig.height = 4.5}
+f_pi_n <- plot_param("pi", NOISE_PROP, "pi estimates with noise")
+save_p(f_pi_n, "08b_sim_pi_estimates_noise.png", w = 8, h = 4.5)
+f_pi_n
+```
+
+# References
+
+- Ventura, M., Jacques, J. and Zuccolotto, P. (2025). Model-based clustering of multivariate rating data accounting for feeling and uncertainty. *Journal of Classification*. https://doi.org/10.1007/s00357-025-09521-6

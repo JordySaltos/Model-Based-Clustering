@@ -1,0 +1,28 @@
+# ---------------------------------------------------------------------------
+# R environment for: "MLC-CUB Analysis of University Satisfaction"
+# ---------------------------------------------------------------------------
+# R version        >= 4.2.0
+# System           Rtools44/45 (Windows), or a working C/C++ toolchain (Linux/macOS)
+#                  -- required to compile CUBClustR from source
+# Extra            CUBClustR_*.tar.gz must sit next to the .Rmd file
+# ---------------------------------------------------------------------------
+
+# --- CRAN packages -----------------------------------------------------------
+CUB>=1.0.0
+doParallel
+foreach
+ggplot2>=3.4.0
+mclust>=6.0
+Rcpp>=1.0.0
+reshape2
+vegan>=2.6
+
+# --- Optional / transitive ---------------------------------------------------
+# knitr and rmarkdown are bundled with RStudio; listed here for completeness
+knitr>=1.40
+rmarkdown>=2.20
+rstudioapi
+
+# --- Local package (not on CRAN) ---------------------------------------------
+# CUBClustR  --  install from CUBClustR_1.0.0.tar.gz
+CUBClustR==1.0.0
